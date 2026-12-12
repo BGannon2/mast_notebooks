@@ -1,0 +1,156 @@
+name: Test PR 140 concurrent GIF storage (MAST fork only)
+'on':
+  push:
+    branches: [test/pr140-gif-race]
+    paths: ['.github/workflows/test-pr140-gif-race.yml']
+permissions:
+  contents: read
+jobs:
+  storage-race:
+    if: github.repository == 'BGannon2/mast_notebooks'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            notebooks/Kepler/identifying_transiting_planet_signals
+            notebooks/Kepler/lightkurve_interactively_inspecting_TPFs_and_LCs
+      - name: Force a stale push and verify both notebook and GIF pairs survive
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --max-time 30 https://raw.githubusercontent.com/BGannon2/notebook-ci-actions/4d1268d15b6b1008d3c0b3f86291411af946101a/.github/workflows/notebook-ci-unified.yml -o "$RUNNER_TEMP/shared.yml"
+          python3 - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          import textwrap
+          from pathlib import Path
+
+          source = Path.cwd()
+          lab = Path(tempfile.mkdtemp(dir=os.environ['RUNNER_TEMP']))
+          bare = lab / 'storage.git'
+          seed = lab / 'seed'
+          gate = lab / 'gate'
+          tools = lab / 'bin'
+          for d in (seed, gate, tools):
+              d.mkdir()
+          git_path = shutil.which('git')
+          def git(cwd, *args):
+              return subprocess.check_output([git_path, *map(str, args)], cwd=cwd)
+          def init(cwd):
+              git(cwd, 'init', '-q', '-b', 'main')
+              git(cwd, 'config', 'user.name', 'GitHub Actions test')
+              git(cwd, 'config', 'user.email', 'github-actions@example.invalid')
+
+          # Run the exact reviewed storage block, not a reimplementation.
+          workflow = (Path(os.environ['RUNNER_TEMP']) / 'shared.yml').read_text()
+          block = workflow.split('      - name: Store executed notebook to gh-storage\n', 1)[1]
+          block = block.split('\n      - name: Record execution result', 1)[0]
+          script = lab / 'store.sh'
+          script.write_text(textwrap.dedent(block.split('        run: |\n', 1)[1]))
+          subprocess.run(['bash', '-n', str(script)], check=True)
+
+          stems = ('identifying_transiting_planet_signals', 'lightkurve_interactively_inspecting_TPFs_and_LCs')
+          git(lab, 'init', '--bare', '-q', bare)
+          init(seed)
+          sentinel = Path('unrelated.txt')
+          preserved = b'untouched existing storage\n'
+          (seed / sentinel).write_bytes(preserved)
+          expected = {str(sentinel): preserved}
+          workers = []
+          for i, stem in enumerate(stems):
+              root = Path('notebooks/Kepler') / stem
+              notebook = root / (stem + '.ipynb')
+              gif = root / 'interact_bls.gif'
+              worker = lab / f'worker-{i}'
+              (worker / root).mkdir(parents=True)
+              (seed / root).mkdir(parents=True)
+              init(worker)
+              git(worker, 'remote', 'add', 'origin', bare)
+              original = (source / gif).read_bytes()
+              assert original[:6] in (b'GIF87a', b'GIF89a') and original.endswith(b';'), gif
+              (seed / gif).write_bytes(original)
+              (worker / gif).write_bytes(original)
+              nb = json.loads((source / notebook).read_text())
+              assert any(c['cell_type'] == 'markdown' and 'interact_bls.gif' in ''.join(c['source']) for c in nb['cells']), notebook
+              nb['metadata']['ci_publish_assets'] = [gif.name]
+              p = worker / notebook
+              p.write_text(json.dumps(nb))
+              git(worker, 'add', '--', notebook, gif)
+              git(worker, 'commit', '-qm', 'Track notebook and GIF fixture')
+              head = git(worker, 'rev-parse', 'HEAD')
+
+              # Simulate the output boundary without rerunning unrelated Kepler science.
+              cell = next(c for c in nb['cells'] if c['cell_type'] == 'code')
+              cell['execution_count'] = 1
+              cell['outputs'] = [{'output_type':'stream','name':'stdout','text':[f'fixture output {i}']}]
+              p.write_text(json.dumps(nb))
+              # Add a valid GIF comment block before the trailer; keep image frames unchanged.
+              label = f'fork race output {i}'.encode()
+              (worker / gif).write_bytes(original[:-1] + bytes([33,254,len(label)]) + label + bytes([0,59]))
+              (worker / root / 'intermediate.asdf').write_bytes(b'do not publish')
+              expected.update({str(notebook): p.read_bytes(), str(gif): (worker / gif).read_bytes()})
+              workers.append((i, worker, notebook, head))
+
+          git(seed, 'add', '.')
+          git(seed, 'commit', '-qm', 'Seed existing storage and both original GIFs')
+          base = git(seed, 'rev-parse', 'HEAD').decode().strip()
+          git(seed, 'push', bare, 'HEAD:refs/heads/gh-storage')
+
+          # Pause the real first pushes after both jobs have prepared commits. Let job 0
+          # publish first, then Git itself rejects job 1's stale non-force push.
+          wrapper = tools / 'git'
+          wrapper.write_text('''#!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "$#" == 5 && "$3" == push && "$5" == HEAD:refs/heads/gh-storage && ! -e "$RACE_GATE/ready-$RACE_ID" ]]; then
+            "$REAL_GIT" -C "$2" rev-parse HEAD^ > "$RACE_GATE/ready-$RACE_ID"
+            other=$((1 - RACE_ID))
+            deadline=$((SECONDS + 30))
+            while [[ ! -s "$RACE_GATE/ready-$other" ]]; do
+              (( SECONDS < deadline )) || exit 91
+              sleep 0.1
+            done
+            if [[ "$RACE_ID" == 0 ]]; then
+              "$REAL_GIT" "$@"
+              touch "$RACE_GATE/first-published"
+              exit 0
+            fi
+            while [[ ! -e "$RACE_GATE/first-published" ]]; do
+              (( SECONDS < deadline )) || exit 92
+              sleep 0.1
+            done
+          fi
+          exec "$REAL_GIT" "$@"
+          ''')
+          wrapper.chmod(0o755)
+
+          def store(job):
+              i, cwd, path, head = job
+              env = dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}', NOTEBOOK_PATH=str(path),
+                         RACE_ID=str(i), RACE_GATE=str(gate), REAL_GIT=git_path)
+              r = subprocess.run(['bash', str(script)], cwd=cwd, env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=80)
+              assert git(cwd, 'rev-parse', 'HEAD') == head
+              return r
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              results = list(pool.map(store, workers))
+          for i, result in enumerate(results):
+              print(f'--- worker {i} ---\n{result.stdout}', flush=True)
+              assert result.returncode == 0, result.returncode
+          assert (gate / 'ready-0').read_text().strip() == (gate / 'ready-1').read_text().strip() == base
+          loser = results[1].stdout
+          assert '[rejected]' in loser and 'Storage push failed on attempt 1; retrying' in loser, loser
+          branch = 'refs/heads/gh-storage'
+          stored = set(git(bare, 'ls-tree', '-r', '--name-only', branch).decode().splitlines())
+          assert stored == set(expected), stored
+          for path, data in expected.items():
+              assert git(bare, 'show', f'{branch}:{path}') == data, path
+          assert git(bare, 'rev-list', '--count', f'{base}..{branch}').strip() == b'2'
+          print('PASS: both jobs started from the same commit; one push was rejected and retried; both notebooks, both GIFs and the existing file survived byte for byte.')
+          PY
