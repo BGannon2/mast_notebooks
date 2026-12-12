@@ -1,0 +1,53 @@
+name: Test PR 140 notebook storage (MAST fork only)
+'on':
+  push:
+    branches: [test/pr140-mast-storage]
+    paths: ['.github/workflows/test-pr140-mast-storage.yml']
+permissions:
+  contents: read
+jobs:
+  run-notebook:
+    if: github.repository == 'BGannon2/mast_notebooks'
+    permissions:
+      contents: write
+    uses: BGannon2/notebook-ci-actions/.github/workflows/notebook-ci-unified.yml@4d1268d15b6b1008d3c0b3f86291411af946101a
+    with:
+      execution-mode: on-demand
+      trigger-event: execute
+      single-notebook: notebooks/TESS/beginner_tic_search_hd209458/beginner_tic_search_hd209458.ipynb
+      python-version: '3.13'
+      enable-validation: true
+      enable-execution: true
+      enable-storage: true
+      enable-security: false
+      enable-html-build: false
+      enable-pep8: false
+      enable-link-check: false
+      enable-a11y-nb-check: false
+      enable-a11y-html-check: false
+      enable-a11y-copilot: false
+  verify-storage:
+    if: github.repository == 'BGannon2/mast_notebooks'
+    needs: run-notebook
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: gh-storage
+          persist-credentials: false
+      - name: Verify only the executed notebook was stored
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+          path = 'notebooks/TESS/beginner_tic_search_hd209458/beginner_tic_search_hd209458.ipynb'
+          files = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', 'HEAD'], text=True).splitlines()
+          assert files == [path], files
+          data = json.loads(Path(path).read_text())
+          assert 'ci_publish_assets' not in data['metadata']
+          cells = [c for c in data['cells'] if c['cell_type'] == 'code']
+          assert cells and all(c['execution_count'] is not None for c in cells)
+          assert any(o.get('output_type') == 'stream' and 'Number of TIC objects' in ''.join(o.get('text', '')) for c in cells for o in c['outputs'])
+          print('Verified: fork storage contains only the executed MAST notebook, without asset metadata.')
+          PY
